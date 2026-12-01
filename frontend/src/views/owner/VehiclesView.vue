@@ -94,7 +94,6 @@ onMounted(loadVehicles)
         <el-input
           v-model="plate"
           placeholder="输入车牌，例如 京A12345"
-          maxlength="8"
           clearable
           class="plate-input"
           @keyup.enter="bindVehicle"
