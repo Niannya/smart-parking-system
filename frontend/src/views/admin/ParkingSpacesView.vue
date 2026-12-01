@@ -18,6 +18,12 @@ const statusFilter = ref('')
 const spaces = ref([])
 const loading = ref(false)
 const lotsLoading = ref(false)
+const areasLoading = ref(false)
+const switchingLot = ref(false)
+
+// 请求序号：切场后旧请求返回时直接丢弃，避免旧数据覆盖新场的数据
+let areaRequestSeq = 0
+let spaceRequestSeq = 0
 
 const dialogVisible = ref(false)
 const dialogMode = ref('create')
@@ -63,11 +69,11 @@ function formatTime(value) {
 async function loadLots() {
   lotsLoading.value = true
   try {
-    lots.value = await listLotOptions()
-    if (lots.value.length > 0 && lotId.value == null) {
-      lotId.value = lots.value[0].id
-      await loadAreas()
-      await loadSpaces()
+    const options = await listLotOptions()
+    lots.value = options
+    if (options.length > 0 && lotId.value == null) {
+      lotId.value = options[0].id
+      await handleLotChange()
     }
   } catch (e) {
     ElMessage.error(e.message)
@@ -77,45 +83,80 @@ async function loadLots() {
 }
 
 async function loadAreas() {
-  if (lotId.value == null) {
+  const requestLotId = lotId.value
+  const seq = ++areaRequestSeq
+  if (requestLotId == null) {
     areas.value = []
+    areasLoading.value = false
     return
   }
+  areasLoading.value = true
   try {
-    areas.value = await listAreas({ lotId: lotId.value })
+    const data = await listAreas({ lotId: requestLotId })
+    // 场已切换或又发了新请求：丢弃这次响应
+    if (seq !== areaRequestSeq || requestLotId !== lotId.value) return
+    areas.value = data
   } catch (e) {
-    ElMessage.error(e.message)
+    if (seq === areaRequestSeq && requestLotId === lotId.value) ElMessage.error(e.message)
+  } finally {
+    if (seq === areaRequestSeq) areasLoading.value = false
   }
 }
 
 async function loadSpaces() {
-  if (lotId.value == null) {
+  const requestLotId = lotId.value
+  const requestAreaId = areaId.value
+  const requestStatus = statusFilter.value
+  const seq = ++spaceRequestSeq
+  if (requestLotId == null) {
     spaces.value = []
+    loading.value = false
     return
   }
   loading.value = true
   try {
-    spaces.value = await listSpaces({
-      lotId: lotId.value,
-      areaId: areaId.value || undefined,
-      status: statusFilter.value || undefined,
+    const data = await listSpaces({
+      lotId: requestLotId,
+      areaId: requestAreaId || undefined,
+      status: requestStatus || undefined,
     })
+    // 场/区域/状态任一已变化：这份结果属于过期请求，直接丢弃
+    if (seq !== spaceRequestSeq || requestLotId !== lotId.value
+      || requestAreaId !== areaId.value || requestStatus !== statusFilter.value) {
+      return
+    }
+    spaces.value = data
   } catch (e) {
-    ElMessage.error(e.message)
+    if (seq === spaceRequestSeq && requestLotId === lotId.value) ElMessage.error(e.message)
   } finally {
-    loading.value = false
+    if (seq === spaceRequestSeq) loading.value = false
   }
 }
 
 async function handleLotChange() {
+  // 切场的第一时间清空上一个场的区域和车位，防止把车位建到旧场/旧区域
   areaId.value = ''
-  await loadAreas()
-  await loadSpaces()
+  areas.value = []
+  spaces.value = []
+  switchingLot.value = true
+  try {
+    await Promise.all([loadAreas(), loadSpaces()])
+  } finally {
+    switchingLot.value = false
+  }
+}
+
+function isLotDataReady() {
+  return lotId.value != null && !switchingLot.value && !areasLoading.value
 }
 
 function openCreate() {
   if (lotId.value == null) {
     ElMessage.warning('请先选择停车场')
+    return
+  }
+  if (switchingLot.value || areasLoading.value) {
+    ElMessage.warning('该停车场的区域还在加载，请稍候')
     return
   }
   if (areas.value.length === 0) {
@@ -222,7 +263,7 @@ onMounted(loadLots)
         </p>
       </div>
       <div class="actions">
-        <el-button type="primary" :disabled="lotId == null" @click="openCreate">新增车位</el-button>
+        <el-button type="primary" :disabled="!isLotDataReady()" @click="openCreate">新增车位</el-button>
         <el-button @click="loadSpaces">刷新</el-button>
       </div>
     </header>
@@ -243,7 +284,15 @@ onMounted(loadLots)
         />
       </el-select>
 
-      <el-select v-model="areaId" placeholder="全部区域" clearable style="width: 160px" @change="loadSpaces">
+      <el-select
+        v-model="areaId"
+        placeholder="全部区域"
+        clearable
+        style="width: 160px"
+        :loading="areasLoading"
+        :disabled="switchingLot"
+        @change="loadSpaces"
+      >
         <el-option
           v-for="area in areas"
           :key="area.id"
@@ -271,7 +320,7 @@ onMounted(loadLots)
       :closable="false"
     />
 
-    <el-table v-loading="loading" :data="spaces" border stripe>
+    <el-table v-loading="loading || switchingLot" :data="spaces" border stripe>
       <el-table-column label="车位编号" width="150">
         <template #default="{ row }">
           <span class="space-code">{{ row.areaCode }}-{{ row.spaceCode }}</span>

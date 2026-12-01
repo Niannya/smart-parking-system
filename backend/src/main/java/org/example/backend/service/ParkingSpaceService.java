@@ -2,6 +2,7 @@ package org.example.backend.service;
 
 import org.example.backend.common.BusinessException;
 import org.example.backend.common.ErrorCode;
+import org.example.backend.common.ParkingLotGuard;
 import org.example.backend.dto.ParkingSpaceCreateRequest;
 import org.example.backend.dto.ParkingSpaceStatusRequest;
 import org.example.backend.dto.ParkingSpaceUpdateRequest;
@@ -30,6 +31,10 @@ import java.util.Objects;
  *   <li>状态 API 只接受 FREE/DISABLED，OCCUPIED 一律拒绝（4103），外部不能设置 OCCUPIED；</li>
  *   <li>有历史记录的车位不能物理删除（4104）。</li>
  * </ol>
+ *
+ * <p>并发约定：所有写操作先用成员 1 的 {@link ParkingLotGuard} 锁住所属停车场行，
+ * 锁前只按区域/车位 ID 取归属（不读状态），锁后再读区域与车位的当前状态。
+ * 锁后读状态使用独立的 Mapper 语句，避免 MyBatis 一级缓存把锁前的旧结果返回来。</p>
  */
 @Service
 public class ParkingSpaceService {
@@ -44,11 +49,14 @@ public class ParkingSpaceService {
 
     private final ParkingSpaceMapper parkingSpaceMapper;
     private final CurrentUserProvider currentUserProvider;
+    private final ParkingLotGuard parkingLotGuard;
 
     public ParkingSpaceService(ParkingSpaceMapper parkingSpaceMapper,
-                               CurrentUserProvider currentUserProvider) {
+                               CurrentUserProvider currentUserProvider,
+                               ParkingLotGuard parkingLotGuard) {
         this.parkingSpaceMapper = parkingSpaceMapper;
         this.currentUserProvider = currentUserProvider;
+        this.parkingLotGuard = parkingLotGuard;
     }
 
     public List<ParkingSpace> list(Long lotId, Long areaId, String status) {
@@ -78,25 +86,20 @@ public class ParkingSpaceService {
         String spaceCode = RequestValues.requireCode(request.getSpaceCode(), "车位编号", CODE_MAX_LENGTH);
         String description = RequestValues.normalizeDescription(request.getDescription(), DESCRIPTION_MAX_LENGTH);
 
-        ParkingArea area = parkingSpaceMapper.selectAreaById(areaId);
-        if (area == null) {
+        // 锁前只取归属，不读区域状态：状态必须在拿到停车场锁之后再查，
+        // 否则「先读区域、再等锁」期间区域被停用时，会按旧状态把车位建进已停用的区域。
+        Long lotId = parkingSpaceMapper.selectAreaLotId(areaId);
+        if (lotId == null) {
             throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
         }
+        parkingLotGuard.lockActiveLot(lotId);
 
-        // 先锁停车场，再读区域状态：与区域启停、入场保持同一加锁顺序
-        String lotStatus = parkingSpaceMapper.lockLotStatus(area.getParkingLotId());
-        if (lotStatus == null) {
-            throw new BusinessException(ErrorCode.LOT_NOT_FOUND, "停车场不存在");
-        }
-        if (!ACTIVE.equals(lotStatus)) {
-            throw new BusinessException(ErrorCode.LOT_DISABLED, "该停车场已停用，不能新增车位");
-        }
-
-        ParkingArea currentArea = parkingSpaceMapper.selectAreaById(areaId);
-        if (currentArea == null) {
+        // 锁后用独立语句重读区域状态（不复用锁前的查询，避免一级缓存返回旧值）
+        String areaStatus = parkingSpaceMapper.selectAreaStatus(areaId);
+        if (areaStatus == null) {
             throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
         }
-        if (!ACTIVE.equals(currentArea.getStatus())) {
+        if (!ACTIVE.equals(areaStatus)) {
             throw new BusinessException(ErrorCode.AREA_DISABLED, "该区域已停用，不能新增车位");
         }
 
@@ -122,12 +125,10 @@ public class ParkingSpaceService {
         request.rejectUnknownFields();
 
         Long spaceId = RequestValues.requirePositive(id, "车位 ID 必须为正整数");
-        ParkingSpace existing = requireSpace(spaceId);
+        parkingLotGuard.lockLot(requireSpaceLotId(spaceId));
 
-        String lotStatus = parkingSpaceMapper.lockLotStatusBySpaceId(spaceId);
-        if (lotStatus == null) {
-            throw new BusinessException(ErrorCode.LOT_NOT_FOUND, "停车场不存在");
-        }
+        // 锁后重新读取车位：状态、编号、归属都以锁后的最新值为准
+        ParkingSpace existing = requireSpace(spaceId);
         if (!FREE.equals(existing.getStatus())) {
             throw new BusinessException(ErrorCode.SPACE_OCCUPIED, "只有空闲（FREE）车位可以修改");
         }
@@ -157,12 +158,16 @@ public class ParkingSpaceService {
 
         Long spaceId = RequestValues.requirePositive(id, "车位 ID 必须为正整数");
         String targetStatus = RequestValues.parseStatus(request.getStatus(), false, FREE, DISABLED);
-        ParkingSpace existing = requireSpace(spaceId);
 
-        String lotStatus = parkingSpaceMapper.lockLotStatusBySpaceId(spaceId);
-        if (lotStatus == null) {
-            throw new BusinessException(ErrorCode.LOT_NOT_FOUND, "停车场不存在");
+        // 锁前只取归属；启用要求停车场 ACTIVE，停用不限制停车场状态
+        Long lotId = requireSpaceLotId(spaceId);
+        if (FREE.equals(targetStatus)) {
+            parkingLotGuard.lockActiveLot(lotId);
+        } else {
+            parkingLotGuard.lockLot(lotId);
         }
+
+        ParkingSpace existing = requireSpace(spaceId);
         if (OCCUPIED.equals(existing.getStatus())) {
             throw new BusinessException(ErrorCode.SPACE_OCCUPIED, "占用中的车位不能停用或启用");
         }
@@ -178,15 +183,12 @@ public class ParkingSpaceService {
             return parkingSpaceMapper.selectById(spaceId);
         }
 
-        // 启用：停车场与区域都必须处于启用状态
-        if (!ACTIVE.equals(lotStatus)) {
-            throw new BusinessException(ErrorCode.LOT_DISABLED, "该停车场已停用，不能启用车位");
-        }
-        ParkingArea area = parkingSpaceMapper.selectAreaById(existing.getAreaId());
-        if (area == null) {
+        // 启用：区域必须处于启用状态。区域状态在锁定停车场之后再读，且用独立语句避免旧缓存
+        String areaStatus = parkingSpaceMapper.selectAreaStatus(existing.getAreaId());
+        if (areaStatus == null) {
             throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
         }
-        if (!ACTIVE.equals(area.getStatus())) {
+        if (!ACTIVE.equals(areaStatus)) {
             throw new BusinessException(ErrorCode.AREA_DISABLED, "该区域已停用，不能启用该车位");
         }
 
@@ -201,14 +203,9 @@ public class ParkingSpaceService {
     public void delete(Long id) {
         requireAdmin();
         Long spaceId = RequestValues.requirePositive(id, "车位 ID 必须为正整数");
+        parkingLotGuard.lockLot(requireSpaceLotId(spaceId));
+
         ParkingSpace existing = requireSpace(spaceId);
-
-        // 删除与入场、区域/车位启停保持同一加锁顺序：先锁所属停车场，避免删除与入场互相穿插
-        String lotStatus = parkingSpaceMapper.lockLotStatusBySpaceId(spaceId);
-        if (lotStatus == null) {
-            throw new BusinessException(ErrorCode.LOT_NOT_FOUND, "停车场不存在");
-        }
-
         if (!FREE.equals(existing.getStatus())) {
             throw new BusinessException(ErrorCode.SPACE_OCCUPIED, "只有空闲（FREE）车位可以删除");
         }
@@ -224,6 +221,18 @@ public class ParkingSpaceService {
         } catch (DataIntegrityViolationException e) {
             throw new BusinessException(ErrorCode.SPACE_HAS_HISTORY, "该车位仍被停车记录引用，不能删除");
         }
+    }
+
+    /**
+     * 锁前只按车位 ID 取所属停车场 ID，不读车位状态：
+     * 状态必须在锁之后由调用方重新查询，否则锁前的旧状态会参与判断。
+     */
+    private Long requireSpaceLotId(Long spaceId) {
+        Long lotId = parkingSpaceMapper.selectSpaceLotId(spaceId);
+        if (lotId == null) {
+            throw new BusinessException(ErrorCode.SPACE_NOT_FOUND, "车位不存在");
+        }
+        return lotId;
     }
 
     private ParkingSpace requireSpace(Long id) {

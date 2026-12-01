@@ -13,6 +13,11 @@ import java.util.List;
  * <p>归属校验一律通过 {@code parking_space -> parking_area -> parking_lot} JOIN 反查，
  * 不信任请求体里的 lotId。状态变更使用条件 UPDATE（带 expectedStatus），
  * 避免「先查后改」之间状态被入场/离场事务改掉。</p>
+ *
+ * <p>加锁说明：先用 {@code ParkingLotGuard} 锁住所属停车场行，再读车位/区域状态。
+ * 锁前只取归属 ID（selectSpaceLotId / selectAreaLotId），不读状态字段；
+ * 锁后读状态用独立语句（selectAreaStatus），避免同一个 select 被 MyBatis 一级缓存
+ * 命中而拿到锁前的旧对象。</p>
  */
 @Mapper
 public interface ParkingSpaceMapper {
@@ -46,9 +51,12 @@ public interface ParkingSpaceMapper {
     /** 读取区域基本信息（id、所属停车场、编号、状态），用于归属与启用状态校验。 */
     ParkingArea selectAreaById(@Param("areaId") Long areaId);
 
-    /** 锁定停车场行并返回状态；返回 null 表示不存在。 */
-    String lockLotStatus(@Param("lotId") Long lotId);
+    /** 锁前只取区域所属停车场 ID；返回 null 表示区域不存在。 */
+    Long selectAreaLotId(@Param("areaId") Long areaId);
 
-    /** 按车位锁定其所属停车场行并返回停车场状态。 */
-    String lockLotStatusBySpaceId(@Param("spaceId") Long spaceId);
+    /** 锁后读取区域当前状态；返回 null 表示区域已被删除。 */
+    String selectAreaStatus(@Param("areaId") Long areaId);
+
+    /** 锁前只取车位所属停车场 ID；返回 null 表示车位不存在。 */
+    Long selectSpaceLotId(@Param("spaceId") Long spaceId);
 }

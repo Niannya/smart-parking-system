@@ -97,20 +97,25 @@
         WHERE a.id = #{areaId}
     </select>
 
-    <select id="lockLotStatus" resultType="java.lang.String">
-        SELECT l.status
-        FROM parking_lot l
-        WHERE l.id = #{lotId}
-        FOR UPDATE
+    <!-- 锁前只取归属，不取状态 -->
+    <select id="selectAreaLotId" resultType="java.lang.Long">
+        SELECT a.parking_lot_id
+        FROM parking_area a
+        WHERE a.id = #{areaId}
     </select>
 
-    <select id="lockLotStatusBySpaceId" resultType="java.lang.String">
-        SELECT l.status
-        FROM parking_lot l
-                 JOIN parking_area a ON a.parking_lot_id = l.id
-                 JOIN parking_space s ON s.area_id = a.id
+    <!-- 锁后再读状态：独立语句，不会被之前的 selectAreaById 一级缓存命中 -->
+    <select id="selectAreaStatus" resultType="java.lang.String">
+        SELECT a.status
+        FROM parking_area a
+        WHERE a.id = #{areaId}
+    </select>
+
+    <select id="selectSpaceLotId" resultType="java.lang.Long">
+        SELECT a.parking_lot_id
+        FROM parking_space s
+                 JOIN parking_area a ON a.id = s.area_id
         WHERE s.id = #{spaceId}
-        FOR UPDATE OF l
     </select>
 
 </mapper>
