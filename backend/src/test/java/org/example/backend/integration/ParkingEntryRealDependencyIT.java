@@ -1,5 +1,6 @@
 package org.example.backend.integration;
 
+import com.fasterxml.jackson.databind.node.LongNode;
 import org.example.backend.common.BusinessException;
 import org.example.backend.dto.ParkingEntryRequest;
 import org.example.backend.dto.ParkingEntryResult;
@@ -120,7 +121,7 @@ class ParkingEntryRealDependencyIT {
 
     private ParkingEntryRequest request(String plate, Long lotId) {
         ParkingEntryRequest request = new ParkingEntryRequest();
-        request.setLotId(lotId);
+        request.setLotId(lotId == null ? null : LongNode.valueOf(lotId));
         request.setLicensePlate(plate);
         return request;
     }

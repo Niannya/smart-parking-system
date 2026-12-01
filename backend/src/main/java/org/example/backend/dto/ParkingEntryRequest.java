@@ -1,5 +1,9 @@
 package org.example.backend.dto;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import org.example.backend.common.BusinessException;
+import org.example.backend.common.ErrorCode;
+
 /**
  * 车辆入场请求体：{@code {"lotId":1,"licensePlate":"京A12345"}}。
  *
@@ -8,15 +12,19 @@ package org.example.backend.dto;
  */
 public class ParkingEntryRequest extends RejectUnknownJsonRequest {
 
-    private Long lotId;
+    private JsonNode lotId;
     private String licensePlate;
 
-    public Long getLotId() {
-        return lotId;
+    public void setLotId(JsonNode lotId) {
+        this.lotId = lotId;
     }
 
-    public void setLotId(Long lotId) {
-        this.lotId = lotId;
+    /** 只接受正的 JSON 整数，避免小数反序列化成 Long 时被截断为其他停车场 ID。 */
+    public long requireLotId() {
+        if (lotId == null || !lotId.isIntegralNumber() || !lotId.canConvertToLong() || lotId.longValue() <= 0) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST, "lotId 必填，且必须为正整数");
+        }
+        return lotId.longValue();
     }
 
     public String getLicensePlate() {

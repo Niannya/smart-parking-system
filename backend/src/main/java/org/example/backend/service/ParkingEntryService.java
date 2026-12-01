@@ -10,7 +10,6 @@ import org.example.backend.mapper.ParkingEntryMapper;
 import org.example.backend.support.CurrentUserProvider;
 import org.example.backend.support.CurrentUserView;
 import org.example.backend.support.PlateNormalizer;
-import org.example.backend.support.RequestValues;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -73,7 +72,7 @@ public class ParkingEntryService {
         }
 
         CurrentUserView admin = requireAdmin();
-        Long lotId = RequestValues.requirePositive(request.getLotId(), "lotId 必填，且必须为正整数");
+        Long lotId = request.requireLotId();
 
         // 2. 同一事务的第一条：成员 1 的 Guard 锁停车场行并校验 ACTIVE
         parkingEntryDependency.lockActiveLot(lotId);

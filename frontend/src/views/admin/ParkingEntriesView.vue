@@ -3,6 +3,8 @@ import { onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { createEntry, listParkingLotOptions } from '../../api/entry'
 
+const PLATE_PATTERN = /^[京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼][A-Z][A-HJ-NP-Z0-9]{5,6}$/
+
 const lots = ref([])
 const lotId = ref(null)
 const plate = ref('')
@@ -41,6 +43,10 @@ async function submit() {
   const normalized = normalizePlate(plate.value)
   if (!normalized) {
     ElMessage.warning('请输入车牌')
+    return
+  }
+  if (!PLATE_PATTERN.test(normalized)) {
+    ElMessage.warning('车牌格式不正确，示例：京A12345')
     return
   }
 
@@ -92,7 +98,6 @@ onMounted(loadLots)
           <el-input
             v-model="plate"
             placeholder="例如 京A12345"
-            maxlength="8"
             clearable
             class="plate-input"
             @keyup.enter="submit"
