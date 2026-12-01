@@ -1,11 +1,16 @@
 package org.example.backend.service;
 
 import org.example.backend.common.BusinessException;
-import org.example.backend.dto.ParkingAreaSaveRequest;
-import org.example.backend.dto.ParkingLotOption;
+import org.example.backend.common.ErrorCode;
+import org.example.backend.common.ParkingLotGuard;
+import org.example.backend.dto.ParkingAreaCreateRequest;
+import org.example.backend.dto.ParkingAreaStatusRequest;
+import org.example.backend.dto.ParkingAreaUpdateRequest;
 import org.example.backend.entity.ParkingArea;
 import org.example.backend.mapper.ParkingAreaMapper;
-import org.example.backend.support.TextNormalizer;
+import org.example.backend.support.CurrentUserProvider;
+import org.example.backend.support.CurrentUserView;
+import org.example.backend.support.RequestValues;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
@@ -14,14 +19,20 @@ import org.springframework.transaction.annotation.Transactional;
 import java.util.List;
 
 /**
- * 停车区域业务。
+ * 停车区域业务（M2-02）。
  *
- * <p>业务规则来源：需求分析 FR-AREA-01~05、数据字典 6.4。
- * 关键几点：
- * 1. 区域编号在同一停车场内唯一，先查后插，数据库唯一约束作为并发兜底；
- * 2. 编号入库前必须去空格转大写，否则违反数据库 CHECK 约束；
- * 3. 区域下有车位不能删除（FR-AREA-04）；
- * 4. 区域下有在场车辆不能停用（数据字典 6.4）。</p>
+ * <p>业务规则来源：接口契约第 3 节、任务书 2.1、数据字典 6.4：</p>
+ * <ol>
+ *   <li>按 lotId 查询并按 areaCode 排序；</li>
+ *   <li>只有启用（ACTIVE）停车场能新增/启用区域；</li>
+ *   <li>区域编号同场唯一，先查后插，数据库唯一约束作为并发兜底（4002）；</li>
+ *   <li>更新只允许名称与说明，归属与编号不可改；</li>
+ *   <li>启停先锁停车场行，锁后再读区域当前状态，判断与更新都基于锁后的最新值（4004）；</li>
+ *   <li>区域下有车位不允许删除（4003）。</li>
+ * </ol>
+ *
+ * <p>加锁顺序：停车场 → 区域 → 车位。锁一律走成员 1 的 {@link ParkingLotGuard}，
+ * 加锁前只按区域 ID 取所属停车场 ID，不读取任何会被并发改掉的状态字段。</p>
  */
 @Service
 public class ParkingAreaService {
@@ -30,161 +41,160 @@ public class ParkingAreaService {
     private static final int NAME_MAX_LENGTH = 50;
     private static final int DESCRIPTION_MAX_LENGTH = 255;
 
-    private final ParkingAreaMapper parkingAreaMapper;
+    private static final String ACTIVE = "ACTIVE";
+    private static final String DISABLED = "DISABLED";
 
-    public ParkingAreaService(ParkingAreaMapper parkingAreaMapper) {
+    private final ParkingAreaMapper parkingAreaMapper;
+    private final CurrentUserProvider currentUserProvider;
+    private final ParkingLotGuard parkingLotGuard;
+
+    public ParkingAreaService(ParkingAreaMapper parkingAreaMapper,
+                              CurrentUserProvider currentUserProvider,
+                              ParkingLotGuard parkingLotGuard) {
         this.parkingAreaMapper = parkingAreaMapper;
+        this.currentUserProvider = currentUserProvider;
+        this.parkingLotGuard = parkingLotGuard;
     }
 
     public List<ParkingArea> list(Long lotId, String status) {
-        if (lotId == null) {
-            throw new BusinessException(4001, "请先选择停车场");
-        }
-        String normalizedStatus = status == null || status.isBlank() ? null : parseStatus(status);
-        return parkingAreaMapper.selectByLot(lotId, normalizedStatus);
-    }
-
-    public List<ParkingLotOption> listLotOptions() {
-        return parkingAreaMapper.selectActiveLots();
+        requireAdmin();
+        Long requiredLotId = RequestValues.requirePositive(lotId, "lotId 必填，且必须为正整数");
+        String normalizedStatus = RequestValues.parseStatus(status, true, ACTIVE, DISABLED);
+        return parkingAreaMapper.selectByLot(requiredLotId, normalizedStatus);
     }
 
     @Transactional(rollbackFor = Exception.class)
-    public ParkingArea create(ParkingAreaSaveRequest request) {
-        if (request.getLotId() == null) {
-            throw new BusinessException(4001, "请先选择停车场");
-        }
+    public ParkingArea create(ParkingAreaCreateRequest request) {
+        requireAdmin();
+        request.rejectUnknownFields();
 
-        String areaCode = TextNormalizer.normalizeCode(request.getAreaCode());
-        if (areaCode.isEmpty()) {
-            throw new BusinessException(4001, "区域编号不能为空");
-        }
-        if (areaCode.length() > CODE_MAX_LENGTH) {
-            throw new BusinessException(4001, "区域编号不能超过 " + CODE_MAX_LENGTH + " 个字符");
-        }
+        Long lotId = RequestValues.requirePositive(request.getLotId(), "lotId 必填，且必须为正整数");
+        String areaCode = RequestValues.requireCode(request.getAreaCode(), "区域编号", CODE_MAX_LENGTH);
+        String areaName = RequestValues.requireText(request.getAreaName(), "区域名称", NAME_MAX_LENGTH);
+        String description = RequestValues.normalizeDescription(request.getDescription(), DESCRIPTION_MAX_LENGTH);
 
-        String areaName = TextNormalizer.normalizeText(request.getAreaName());
-        if (areaName.isEmpty()) {
-            throw new BusinessException(4001, "区域名称不能为空");
-        }
-        if (areaName.length() > NAME_MAX_LENGTH) {
-            throw new BusinessException(4001, "区域名称不能超过 " + NAME_MAX_LENGTH + " 个字符");
-        }
+        // 先锁停车场行，再判断存在/启用：停用停车场的区域维护不能与入场、车位维护穿插
+        parkingLotGuard.lockActiveLot(lotId);
 
-        String description = normalizeDescription(request.getDescription());
-
-        // 停车场必须存在且处于启用状态，停用停车场不允许再维护区域
-        String lotStatus = parkingAreaMapper.selectLotStatus(request.getLotId());
-        if (lotStatus == null) {
-            throw new BusinessException(4004, "停车场不存在");
-        }
-        if (!"ACTIVE".equals(lotStatus)) {
-            throw new BusinessException(4005, "该停车场已停用，不能新增区域");
-        }
-
-        if (parkingAreaMapper.countByLotAndCode(request.getLotId(), areaCode) > 0) {
-            throw new BusinessException(4002, "该停车场已存在区域编号 " + areaCode);
+        if (parkingAreaMapper.countByLotAndCode(lotId, areaCode) > 0) {
+            throw new BusinessException(ErrorCode.AREA_CODE_EXISTS, "同一停车场内区域编号已存在");
         }
 
         ParkingArea area = new ParkingArea();
-        area.setParkingLotId(request.getLotId());
+        area.setParkingLotId(lotId);
         area.setAreaCode(areaCode);
         area.setAreaName(areaName);
         area.setDescription(description);
         try {
             parkingAreaMapper.insert(area);
         } catch (DuplicateKeyException e) {
-            // 并发下两个请求同时通过上面的查重，由 uk_parking_area_lot_code 拦下第二个
-            throw new BusinessException(4002, "该停车场已存在区域编号 " + areaCode);
+            // 并发下两个请求同时通过查重，由 uk_parking_area_lot_code 拦下第二个
+            throw new BusinessException(ErrorCode.AREA_CODE_EXISTS, "同一停车场内区域编号已存在");
         }
         return parkingAreaMapper.selectById(area.getId());
     }
 
     @Transactional(rollbackFor = Exception.class)
-    public ParkingArea updateInfo(Long id, ParkingAreaSaveRequest request) {
-        ParkingArea existing = requireArea(id);
+    public ParkingArea updateInfo(Long id, ParkingAreaUpdateRequest request) {
+        requireAdmin();
+        request.rejectUnknownFields();
 
-        String areaName = TextNormalizer.normalizeText(request.getAreaName());
-        if (areaName.isEmpty()) {
-            throw new BusinessException(4001, "区域名称不能为空");
-        }
-        if (areaName.length() > NAME_MAX_LENGTH) {
-            throw new BusinessException(4001, "区域名称不能超过 " + NAME_MAX_LENGTH + " 个字符");
-        }
+        Long areaId = RequestValues.requirePositive(id, "区域 ID 必须为正整数");
+        ParkingArea existing = requireArea(areaId);
+
+        String areaName = RequestValues.requireText(request.getAreaName(), "区域名称", NAME_MAX_LENGTH);
+        String description = RequestValues.normalizeDescription(request.getDescription(), DESCRIPTION_MAX_LENGTH);
 
         ParkingArea updating = new ParkingArea();
         updating.setId(existing.getId());
         updating.setAreaName(areaName);
-        updating.setDescription(normalizeDescription(request.getDescription()));
+        updating.setDescription(description);
         parkingAreaMapper.updateInfo(updating);
-        return parkingAreaMapper.selectById(id);
+        ParkingArea saved = parkingAreaMapper.selectById(areaId);
+        if (saved == null) {
+            // 更新与并发删除撞上时 updated=0，回读为空，按「区域不存在」处理
+            throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
+        }
+        return saved;
     }
 
     @Transactional(rollbackFor = Exception.class)
-    public ParkingArea changeStatus(Long id, String targetStatus) {
-        String status = parseStatus(targetStatus);
-        ParkingArea existing = requireArea(id);
+    public ParkingArea changeStatus(Long id, ParkingAreaStatusRequest request) {
+        requireAdmin();
+        request.rejectUnknownFields();
 
-        if (status.equals(existing.getStatus())) {
-            // 幂等：重复点「停用」不再报错，直接返回当前状态
+        Long areaId = RequestValues.requirePositive(id, "区域 ID 必须为正整数");
+        String targetStatus = RequestValues.parseStatus(request.getStatus(), false, ACTIVE, DISABLED);
+
+        // 锁前只取归属：区域状态必须在拿到停车场锁之后再读，否则读到的可能是并发请求改掉之前的旧值
+        Long lotId = parkingAreaMapper.selectLotIdById(areaId);
+        if (lotId == null) {
+            throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
+        }
+
+        // 区域启停同样先锁停车场，保持「停车场 → 区域 → 车位」的加锁顺序；
+        // 启用要求停车场处于 ACTIVE，停用不限制停车场状态（停用场里的区域也要能停用）。
+        if (ACTIVE.equals(targetStatus)) {
+            parkingLotGuard.lockActiveLot(lotId);
+        } else {
+            parkingLotGuard.lockLot(lotId);
+        }
+
+        ParkingArea existing = requireArea(areaId);
+        if (targetStatus.equals(existing.getStatus())) {
+            // 幂等：重复点同一个按钮直接返回锁后的当前状态
             return existing;
         }
-
-        if ("DISABLED".equals(status)
-                && parkingAreaMapper.countParkingRecordsByArea(id) > 0) {
-            throw new BusinessException(4007, "该区域还有在场车辆，不能停用");
+        if (DISABLED.equals(targetStatus) && parkingAreaMapper.countParkingRecordsByArea(areaId) > 0) {
+            throw new BusinessException(ErrorCode.AREA_HAS_ACTIVE_RECORD, "该区域还有在场车辆，不能停用");
         }
 
-        parkingAreaMapper.updateStatus(id, status);
-        return parkingAreaMapper.selectById(id);
+        int updated = parkingAreaMapper.updateStatus(areaId, targetStatus, existing.getStatus());
+        if (updated != 1) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST, "区域状态已变化，请刷新后重试");
+        }
+        return parkingAreaMapper.selectById(areaId);
     }
 
     @Transactional(rollbackFor = Exception.class)
     public void delete(Long id) {
-        requireArea(id);
+        requireAdmin();
+        Long areaId = RequestValues.requirePositive(id, "区域 ID 必须为正整数");
 
-        int spaceCount = parkingAreaMapper.countSpacesByArea(id);
+        // 与新增车位保持同一加锁顺序：锁前只取归属，先锁停车场，再读区域与车位数量
+        Long lotId = parkingAreaMapper.selectLotIdById(areaId);
+        if (lotId == null) {
+            throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
+        }
+        parkingLotGuard.lockLot(lotId);
+        requireArea(areaId);
+
+        int spaceCount = parkingAreaMapper.countSpacesByArea(areaId);
         if (spaceCount > 0) {
-            throw new BusinessException(4008, "该区域下还有 " + spaceCount + " 个车位，不能删除");
+            throw new BusinessException(ErrorCode.AREA_HAS_SPACES, "该区域下还有 " + spaceCount + " 个车位，不能删除");
         }
 
         try {
-            parkingAreaMapper.deleteById(id);
+            parkingAreaMapper.deleteById(areaId);
         } catch (DataIntegrityViolationException e) {
-            // 外键 fk_parking_space_area 是第二道保险
-            throw new BusinessException(4008, "该区域仍被引用，不能删除");
+            // 外键 fk_parking_space_area / fk_parking_record_space 是第二道保险
+            throw new BusinessException(ErrorCode.AREA_HAS_SPACES, "该区域仍被关联数据引用，不能删除");
         }
     }
 
     private ParkingArea requireArea(Long id) {
-        if (id == null) {
-            throw new BusinessException(4001, "区域编号不能为空");
-        }
         ParkingArea area = parkingAreaMapper.selectById(id);
         if (area == null) {
-            throw new BusinessException(4006, "区域不存在");
+            throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
         }
         return area;
     }
 
-    private String parseStatus(String status) {
-        String normalized = status == null ? "" : status.trim().toUpperCase();
-        if (!"ACTIVE".equals(normalized) && !"DISABLED".equals(normalized)) {
-            throw new BusinessException(4001, "状态只能是 ACTIVE 或 DISABLED");
+    private CurrentUserView requireAdmin() {
+        CurrentUserView user = currentUserProvider.currentUser();
+        if (!user.isAdmin()) {
+            throw new BusinessException(ErrorCode.FORBIDDEN, "当前账号无权执行该操作");
         }
-        return normalized;
-    }
-
-    private String normalizeDescription(String description) {
-        if (description == null) {
-            return null;
-        }
-        String normalized = description.trim();
-        if (normalized.isEmpty()) {
-            return null;
-        }
-        if (normalized.length() > DESCRIPTION_MAX_LENGTH) {
-            throw new BusinessException(4001, "说明不能超过 " + DESCRIPTION_MAX_LENGTH + " 个字符");
-        }
-        return normalized;
+        return user;
     }
 }

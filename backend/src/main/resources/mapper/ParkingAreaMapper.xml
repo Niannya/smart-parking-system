@@ -38,6 +38,13 @@
         WHERE a.id = #{id}
     </select>
 
+    <!-- 加锁前只取归属，不取状态：状态必须在拿到停车场锁之后再读 -->
+    <select id="selectLotIdById" resultType="java.lang.Long">
+        SELECT a.parking_lot_id
+        FROM parking_area a
+        WHERE a.id = #{id}
+    </select>
+
     <select id="countByLotAndCode" resultType="int">
         SELECT COUNT(*)
         FROM parking_area
@@ -62,11 +69,13 @@
         WHERE id = #{id}
     </update>
 
+    <!-- 条件更新：并发下状态已被别人改掉时返回 0，由 Service 转成可读冲突 -->
     <update id="updateStatus">
         UPDATE parking_area
         SET status     = #{status},
             updated_at = CURRENT_TIMESTAMP
         WHERE id = #{id}
+          AND status = #{expectedStatus}
     </update>
 
     <delete id="deleteById">
@@ -86,19 +95,6 @@
                  JOIN parking_space s ON s.id = r.parking_space_id
         WHERE s.area_id = #{areaId}
           AND r.status = 'PARKING'
-    </select>
-
-    <select id="selectLotStatus" resultType="java.lang.String">
-        SELECT status
-        FROM parking_lot
-        WHERE id = #{lotId}
-    </select>
-
-    <select id="selectActiveLots" resultType="org.example.backend.dto.ParkingLotOption">
-        SELECT id, lot_code, lot_name
-        FROM parking_lot
-        WHERE status = 'ACTIVE'
-        ORDER BY lot_code
     </select>
 
 </mapper>
