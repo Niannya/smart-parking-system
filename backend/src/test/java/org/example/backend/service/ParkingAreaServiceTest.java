@@ -1,6 +1,8 @@
 package org.example.backend.service;
 
 import org.example.backend.common.BusinessException;
+import org.example.backend.common.ErrorCode;
+import org.example.backend.common.ParkingLotGuard;
 import org.example.backend.dto.ParkingAreaCreateRequest;
 import org.example.backend.dto.ParkingAreaStatusRequest;
 import org.example.backend.dto.ParkingAreaUpdateRequest;
@@ -12,6 +14,7 @@ import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -22,6 +25,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -37,6 +42,9 @@ class ParkingAreaServiceTest {
 
     @Mock
     private CurrentUserProvider currentUserProvider;
+
+    @Mock
+    private ParkingLotGuard parkingLotGuard;
 
     @InjectMocks
     private ParkingAreaService parkingAreaService;
@@ -73,21 +81,22 @@ class ParkingAreaServiceTest {
 
     @Test
     void createRejectsMissingParkingLot() {
-        when(parkingAreaMapper.lockLotStatus(1L)).thenReturn(null);
+        doThrow(new BusinessException(ErrorCode.LOT_NOT_FOUND, "停车场不存在"))
+                .when(parkingLotGuard).lockActiveLot(1L);
         assertCode(() -> parkingAreaService.create(createRequest(1L)), 2001);
         verify(parkingAreaMapper, never()).insert(any());
     }
 
     @Test
     void createRejectsDisabledParkingLot() {
-        when(parkingAreaMapper.lockLotStatus(1L)).thenReturn("DISABLED");
+        doThrow(new BusinessException(ErrorCode.LOT_DISABLED, "停车场已停用"))
+                .when(parkingLotGuard).lockActiveLot(1L);
         assertCode(() -> parkingAreaService.create(createRequest(1L)), 2005);
         verify(parkingAreaMapper, never()).insert(any());
     }
 
     @Test
     void createRejectsDuplicateAreaCodeInSameLot() {
-        when(parkingAreaMapper.lockLotStatus(1L)).thenReturn("ACTIVE");
         when(parkingAreaMapper.countByLotAndCode(1L, "A")).thenReturn(1);
         assertCode(() -> parkingAreaService.create(createRequest(1L)), 4002);
         verify(parkingAreaMapper, never()).insert(any());
@@ -95,7 +104,6 @@ class ParkingAreaServiceTest {
 
     @Test
     void createNormalizesAreaCodeAndReturnsSavedArea() {
-        when(parkingAreaMapper.lockLotStatus(1L)).thenReturn("ACTIVE");
         when(parkingAreaMapper.countByLotAndCode(1L, "C")).thenReturn(0);
         doAnswer(invocation -> {
             ParkingArea area = invocation.getArgument(0);
@@ -127,8 +135,8 @@ class ParkingAreaServiceTest {
 
     @Test
     void disableAreaWithParkingVehiclesIsRejected() {
+        when(parkingAreaMapper.selectLotIdById(10L)).thenReturn(1L);
         when(parkingAreaMapper.selectById(10L)).thenReturn(area(10L, "A", "ACTIVE"));
-        when(parkingAreaMapper.lockLotStatusByAreaId(10L)).thenReturn("ACTIVE");
         when(parkingAreaMapper.countParkingRecordsByArea(10L)).thenReturn(2);
 
         ParkingAreaStatusRequest request = new ParkingAreaStatusRequest();
@@ -140,8 +148,9 @@ class ParkingAreaServiceTest {
 
     @Test
     void enableAreaOfDisabledLotIsRejected() {
-        when(parkingAreaMapper.selectById(10L)).thenReturn(area(10L, "A", "DISABLED"));
-        when(parkingAreaMapper.lockLotStatusByAreaId(10L)).thenReturn("DISABLED");
+        when(parkingAreaMapper.selectLotIdById(10L)).thenReturn(1L);
+        doThrow(new BusinessException(ErrorCode.LOT_DISABLED, "停车场已停用"))
+                .when(parkingLotGuard).lockActiveLot(1L);
 
         ParkingAreaStatusRequest request = new ParkingAreaStatusRequest();
         request.setStatus("ACTIVE");
@@ -150,9 +159,37 @@ class ParkingAreaServiceTest {
     }
 
     @Test
+    void areaStatusIsReadOnlyAfterParkingLotIsLocked() {
+        when(parkingAreaMapper.selectLotIdById(10L)).thenReturn(1L);
+        when(parkingAreaMapper.selectById(10L)).thenReturn(area(10L, "A", "DISABLED"));
+
+        ParkingAreaStatusRequest request = new ParkingAreaStatusRequest();
+        request.setStatus("DISABLED");
+
+        // 已经停用 → 幂等返回锁后读到的最新状态，不再写库
+        assertThat(parkingAreaService.changeStatus(10L, request).getStatus()).isEqualTo("DISABLED");
+
+        InOrder order = inOrder(parkingLotGuard, parkingAreaMapper);
+        order.verify(parkingAreaMapper).selectLotIdById(10L);
+        order.verify(parkingLotGuard).lockLot(1L);
+        order.verify(parkingAreaMapper).selectById(10L);
+        verify(parkingAreaMapper, never()).updateStatus(any(), any(), any());
+    }
+
+    @Test
+    void changeStatusOfMissingAreaIsRejected() {
+        when(parkingAreaMapper.selectLotIdById(10L)).thenReturn(null);
+
+        ParkingAreaStatusRequest request = new ParkingAreaStatusRequest();
+        request.setStatus("DISABLED");
+
+        assertCode(() -> parkingAreaService.changeStatus(10L, request), 4001);
+    }
+
+    @Test
     void deleteAreaWithSpacesIsRejected() {
+        when(parkingAreaMapper.selectLotIdById(10L)).thenReturn(1L);
         when(parkingAreaMapper.selectById(10L)).thenReturn(area(10L, "A", "ACTIVE"));
-        when(parkingAreaMapper.lockLotStatus(1L)).thenReturn("ACTIVE");
         when(parkingAreaMapper.countSpacesByArea(10L)).thenReturn(3);
 
         assertCode(() -> parkingAreaService.delete(10L), 4003);
@@ -161,8 +198,8 @@ class ParkingAreaServiceTest {
 
     @Test
     void deleteEmptyAreaSucceeds() {
+        when(parkingAreaMapper.selectLotIdById(10L)).thenReturn(1L);
         when(parkingAreaMapper.selectById(10L)).thenReturn(area(10L, "A", "DISABLED"));
-        when(parkingAreaMapper.lockLotStatus(1L)).thenReturn("ACTIVE");
         when(parkingAreaMapper.countSpacesByArea(10L)).thenReturn(0);
 
         parkingAreaService.delete(10L);
@@ -172,7 +209,7 @@ class ParkingAreaServiceTest {
 
     @Test
     void deleteMissingAreaIsRejected() {
-        when(parkingAreaMapper.selectById(10L)).thenReturn(null);
+        when(parkingAreaMapper.selectLotIdById(10L)).thenReturn(null);
         assertCode(() -> parkingAreaService.delete(10L), 4001);
     }
 

@@ -2,6 +2,7 @@ package org.example.backend.service;
 
 import org.example.backend.common.BusinessException;
 import org.example.backend.common.ErrorCode;
+import org.example.backend.common.ParkingLotGuard;
 import org.example.backend.dto.ParkingAreaCreateRequest;
 import org.example.backend.dto.ParkingAreaStatusRequest;
 import org.example.backend.dto.ParkingAreaUpdateRequest;
@@ -26,9 +27,12 @@ import java.util.List;
  *   <li>只有启用（ACTIVE）停车场能新增/启用区域；</li>
  *   <li>区域编号同场唯一，先查后插，数据库唯一约束作为并发兜底（4002）；</li>
  *   <li>更新只允许名称与说明，归属与编号不可改；</li>
- *   <li>停用前先锁停车场行，再检查本区域是否有 PARKING 记录（4004）；</li>
+ *   <li>启停先锁停车场行，锁后再读区域当前状态，判断与更新都基于锁后的最新值（4004）；</li>
  *   <li>区域下有车位不允许删除（4003）。</li>
  * </ol>
+ *
+ * <p>加锁顺序：停车场 → 区域 → 车位。锁一律走成员 1 的 {@link ParkingLotGuard}，
+ * 加锁前只按区域 ID 取所属停车场 ID，不读取任何会被并发改掉的状态字段。</p>
  */
 @Service
 public class ParkingAreaService {
@@ -42,11 +46,14 @@ public class ParkingAreaService {
 
     private final ParkingAreaMapper parkingAreaMapper;
     private final CurrentUserProvider currentUserProvider;
+    private final ParkingLotGuard parkingLotGuard;
 
     public ParkingAreaService(ParkingAreaMapper parkingAreaMapper,
-                              CurrentUserProvider currentUserProvider) {
+                              CurrentUserProvider currentUserProvider,
+                              ParkingLotGuard parkingLotGuard) {
         this.parkingAreaMapper = parkingAreaMapper;
         this.currentUserProvider = currentUserProvider;
+        this.parkingLotGuard = parkingLotGuard;
     }
 
     public List<ParkingArea> list(Long lotId, String status) {
@@ -67,13 +74,7 @@ public class ParkingAreaService {
         String description = RequestValues.normalizeDescription(request.getDescription(), DESCRIPTION_MAX_LENGTH);
 
         // 先锁停车场行，再判断存在/启用：停用停车场的区域维护不能与入场、车位维护穿插
-        String lotStatus = parkingAreaMapper.lockLotStatus(lotId);
-        if (lotStatus == null) {
-            throw new BusinessException(ErrorCode.LOT_NOT_FOUND, "停车场不存在");
-        }
-        if (!ACTIVE.equals(lotStatus)) {
-            throw new BusinessException(ErrorCode.LOT_DISABLED, "该停车场已停用，不能新增区域");
-        }
+        parkingLotGuard.lockActiveLot(lotId);
 
         if (parkingAreaMapper.countByLotAndCode(lotId, areaCode) > 0) {
             throw new BusinessException(ErrorCode.AREA_CODE_EXISTS, "同一停车场内区域编号已存在");
@@ -109,7 +110,12 @@ public class ParkingAreaService {
         updating.setAreaName(areaName);
         updating.setDescription(description);
         parkingAreaMapper.updateInfo(updating);
-        return parkingAreaMapper.selectById(areaId);
+        ParkingArea saved = parkingAreaMapper.selectById(areaId);
+        if (saved == null) {
+            // 更新与并发删除撞上时 updated=0，回读为空，按「区域不存在」处理
+            throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
+        }
+        return saved;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -119,18 +125,24 @@ public class ParkingAreaService {
 
         Long areaId = RequestValues.requirePositive(id, "区域 ID 必须为正整数");
         String targetStatus = RequestValues.parseStatus(request.getStatus(), false, ACTIVE, DISABLED);
-        ParkingArea existing = requireArea(areaId);
 
-        // 区域启停同样先锁停车场，保持「停车场 → 区域 → 车位」的加锁顺序
-        String lotStatus = parkingAreaMapper.lockLotStatusByAreaId(areaId);
-        if (lotStatus == null) {
-            throw new BusinessException(ErrorCode.LOT_NOT_FOUND, "停车场不存在");
+        // 锁前只取归属：区域状态必须在拿到停车场锁之后再读，否则读到的可能是并发请求改掉之前的旧值
+        Long lotId = parkingAreaMapper.selectLotIdById(areaId);
+        if (lotId == null) {
+            throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
         }
-        if (ACTIVE.equals(targetStatus) && !ACTIVE.equals(lotStatus)) {
-            throw new BusinessException(ErrorCode.LOT_DISABLED, "该停车场已停用，不能启用区域");
+
+        // 区域启停同样先锁停车场，保持「停车场 → 区域 → 车位」的加锁顺序；
+        // 启用要求停车场处于 ACTIVE，停用不限制停车场状态（停用场里的区域也要能停用）。
+        if (ACTIVE.equals(targetStatus)) {
+            parkingLotGuard.lockActiveLot(lotId);
+        } else {
+            parkingLotGuard.lockLot(lotId);
         }
+
+        ParkingArea existing = requireArea(areaId);
         if (targetStatus.equals(existing.getStatus())) {
-            // 幂等：重复点同一个按钮直接返回当前状态
+            // 幂等：重复点同一个按钮直接返回锁后的当前状态
             return existing;
         }
         if (DISABLED.equals(targetStatus) && parkingAreaMapper.countParkingRecordsByArea(areaId) > 0) {
@@ -148,13 +160,14 @@ public class ParkingAreaService {
     public void delete(Long id) {
         requireAdmin();
         Long areaId = RequestValues.requirePositive(id, "区域 ID 必须为正整数");
-        ParkingArea existing = requireArea(areaId);
 
-        // 与新增车位保持同一加锁顺序：先锁停车场，再检查车位数量，避免「删区域」与「加车位」互相穿插
-        String lotStatus = parkingAreaMapper.lockLotStatus(existing.getParkingLotId());
-        if (lotStatus == null) {
-            throw new BusinessException(ErrorCode.LOT_NOT_FOUND, "停车场不存在");
+        // 与新增车位保持同一加锁顺序：锁前只取归属，先锁停车场，再读区域与车位数量
+        Long lotId = parkingAreaMapper.selectLotIdById(areaId);
+        if (lotId == null) {
+            throw new BusinessException(ErrorCode.AREA_NOT_FOUND, "停车区域不存在");
         }
+        parkingLotGuard.lockLot(lotId);
+        requireArea(areaId);
 
         int spaceCount = parkingAreaMapper.countSpacesByArea(areaId);
         if (spaceCount > 0) {

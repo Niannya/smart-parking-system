@@ -38,6 +38,13 @@
         WHERE a.id = #{id}
     </select>
 
+    <!-- 加锁前只取归属，不取状态：状态必须在拿到停车场锁之后再读 -->
+    <select id="selectLotIdById" resultType="java.lang.Long">
+        SELECT a.parking_lot_id
+        FROM parking_area a
+        WHERE a.id = #{id}
+    </select>
+
     <select id="countByLotAndCode" resultType="int">
         SELECT COUNT(*)
         FROM parking_area
@@ -88,22 +95,6 @@
                  JOIN parking_space s ON s.id = r.parking_space_id
         WHERE s.area_id = #{areaId}
           AND r.status = 'PARKING'
-    </select>
-
-    <!-- 先锁停车场行，再判断存在/启用状态；返回 null 表示不存在 -->
-    <select id="lockLotStatus" resultType="java.lang.String">
-        SELECT l.status
-        FROM parking_lot l
-        WHERE l.id = #{lotId}
-        FOR UPDATE
-    </select>
-
-    <select id="lockLotStatusByAreaId" resultType="java.lang.String">
-        SELECT l.status
-        FROM parking_lot l
-                 JOIN parking_area a ON a.parking_lot_id = l.id
-        WHERE a.id = #{areaId}
-        FOR UPDATE OF l
     </select>
 
 </mapper>

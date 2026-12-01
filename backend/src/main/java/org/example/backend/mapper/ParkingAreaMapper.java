@@ -9,10 +9,9 @@ import java.util.List;
 /**
  * 停车区域数据访问。SQL 全部写在 resources/mapper/ParkingAreaMapper.xml。
  *
- * <p>行锁说明：区域新增与状态变更都先对所属停车场行 {@code SELECT ... FOR UPDATE}，
- * 与入场、车位、收费规则切换保持同一加锁顺序（停车场 → 区域 → 车位）。
- * 成员 1 的 {@code ParkingLotGuard} 合并后，可用它替换本接口中的两个 lockLot 查询，
- * 业务代码与加锁顺序不变。</p>
+ * <p>行锁说明：区域新增与状态变更都先用成员 1 的 {@code ParkingLotGuard} 锁住所属停车场行，
+ * 再读取/更新区域，与入场、车位、收费规则切换保持同一加锁顺序（停车场 → 区域 → 车位）。
+ * 加锁前只按区域 ID 取所属停车场 ID，不读取会被并发改掉的状态字段。</p>
  */
 @Mapper
 public interface ParkingAreaMapper {
@@ -21,6 +20,12 @@ public interface ParkingAreaMapper {
     List<ParkingArea> selectByLot(@Param("lotId") Long lotId, @Param("status") String status);
 
     ParkingArea selectById(@Param("id") Long id);
+
+    /**
+     * 只取区域所属的停车场 ID，用于「先拿停车场锁、再读区域状态」。
+     * 返回 null 表示区域不存在；不要用 selectById 代替，避免把锁前的旧状态带进业务判断。
+     */
+    Long selectLotIdById(@Param("id") Long id);
 
     /** 同一停车场内区域编号是否已存在。 */
     int countByLotAndCode(@Param("lotId") Long lotId, @Param("areaCode") String areaCode);
@@ -42,10 +47,4 @@ public interface ParkingAreaMapper {
 
     /** 该区域下处于「停车中」的记录数，用于「有在场车辆不能停用」判断。 */
     int countParkingRecordsByArea(@Param("areaId") Long areaId);
-
-    /** 锁定停车场行并返回状态；返回 null 表示停车场不存在（必须先锁再读，不能先查后改）。 */
-    String lockLotStatus(@Param("lotId") Long lotId);
-
-    /** 按区域锁定其所属停车场行并返回停车场状态。 */
-    String lockLotStatusByAreaId(@Param("areaId") Long areaId);
 }
