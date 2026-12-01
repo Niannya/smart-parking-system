@@ -82,7 +82,7 @@ public class ParkingSpaceService {
         requireAdmin();
         request.rejectUnknownFields();
 
-        Long areaId = RequestValues.requirePositive(request.getAreaId(), "areaId 必填，且必须为正整数");
+        Long areaId = request.requireAreaId();
         String spaceCode = RequestValues.requireCode(request.getSpaceCode(), "车位编号", CODE_MAX_LENGTH);
         String description = RequestValues.normalizeDescription(request.getDescription(), DESCRIPTION_MAX_LENGTH);
 

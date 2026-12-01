@@ -1,5 +1,9 @@
 package org.example.backend.dto;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import org.example.backend.common.BusinessException;
+import org.example.backend.common.ErrorCode;
+
 /**
  * 新增停车位请求体：{@code {"areaId":2,"spaceCode":"011","description":null}}。
  *
@@ -7,16 +11,20 @@ package org.example.backend.dto;
  */
 public class ParkingSpaceCreateRequest extends RejectUnknownJsonRequest {
 
-    private Long areaId;
+    private JsonNode areaId;
     private String spaceCode;
     private String description;
 
-    public Long getAreaId() {
-        return areaId;
+    public void setAreaId(JsonNode areaId) {
+        this.areaId = areaId;
     }
 
-    public void setAreaId(Long areaId) {
-        this.areaId = areaId;
+    /** 只接受正的 JSON 整数，避免小数反序列化成 Long 时被截断为其他区域 ID。 */
+    public long requireAreaId() {
+        if (areaId == null || !areaId.isIntegralNumber() || !areaId.canConvertToLong() || areaId.longValue() <= 0) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST, "areaId 必填，且必须为正整数");
+        }
+        return areaId.longValue();
     }
 
     public String getSpaceCode() {

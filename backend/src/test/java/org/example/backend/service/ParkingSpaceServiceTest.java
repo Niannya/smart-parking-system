@@ -1,5 +1,6 @@
 package org.example.backend.service;
 
+import com.fasterxml.jackson.databind.node.LongNode;
 import org.example.backend.common.BusinessException;
 import org.example.backend.common.ErrorCode;
 import org.example.backend.common.ParkingLotGuard;
@@ -265,7 +266,7 @@ class ParkingSpaceServiceTest {
 
     private ParkingSpaceCreateRequest createRequest(Long areaId) {
         ParkingSpaceCreateRequest request = new ParkingSpaceCreateRequest();
-        request.setAreaId(areaId);
+        request.setAreaId(areaId == null ? null : LongNode.valueOf(areaId));
         request.setSpaceCode("011");
         return request;
     }
