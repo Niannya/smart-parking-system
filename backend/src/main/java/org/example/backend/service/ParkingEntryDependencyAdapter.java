@@ -1,31 +1,29 @@
 package org.example.backend.service;
 
-import org.example.backend.common.BusinessException;
-import org.example.backend.common.ErrorCode;
 import org.example.backend.common.ParkingLotGuard;
+import org.example.backend.service.fee.FeeRuleQuery;
+import org.example.backend.service.fee.FeeRuleSnapshot;
 import org.springframework.stereotype.Component;
 
 /**
  * 入场依赖适配器。
  *
- * <p>成员 1 的 {@link ParkingLotGuard} 已合并到 {@code dev}，这里直接委托它锁场；
- * 成员 3 的 {@code FeeRuleQuery} 尚未合并，取规则方法暂时明确报“收费规则接口未接入”，
- * 不在入场 Mapper 里复制规则查询 SQL。</p>
+ * <p>锁场委托成员 1 的 {@link ParkingLotGuard#lockActiveLot(Long)}；
+ * 取规则委托成员 3 的 {@link FeeRuleQuery#findActiveForLot(Long)}。
+ * 两者都已在 {@code dev} 合并，入场服务不再复制锁场/规则 SQL。</p>
  *
- * <p>成员 3 合并后：在本类注入 {@code FeeRuleQuery}，把 {@link #findActiveFeeRuleId(Long)}
- * 改成委托调用并返回规则 ID；详细步骤见 {@code docs/成员2_交付与合并操作说明.md}。</p>
+ * <p>FeeRuleQuery 在停车场没有生效规则时自行抛 4303，适配器不做额外包装；
+ * 调用方处于同一事务，规则快照与入场记录共用 feeRuleId。</p>
  */
 @Component
 public class ParkingEntryDependencyAdapter implements ParkingEntryDependency {
 
-    public static final String FEE_RULE_NOT_READY_MESSAGE =
-            "收费规则接口尚未合并：请先合并成员 3 的 FeeRuleQuery，并接入 "
-                    + "ParkingEntryDependencyAdapter.findActiveFeeRuleId";
-
     private final ParkingLotGuard parkingLotGuard;
+    private final FeeRuleQuery feeRuleQuery;
 
-    public ParkingEntryDependencyAdapter(ParkingLotGuard parkingLotGuard) {
+    public ParkingEntryDependencyAdapter(ParkingLotGuard parkingLotGuard, FeeRuleQuery feeRuleQuery) {
         this.parkingLotGuard = parkingLotGuard;
+        this.feeRuleQuery = feeRuleQuery;
     }
 
     @Override
@@ -35,6 +33,7 @@ public class ParkingEntryDependencyAdapter implements ParkingEntryDependency {
 
     @Override
     public Long findActiveFeeRuleId(Long lotId) {
-        throw new BusinessException(ErrorCode.UNKNOWN_ERROR, FEE_RULE_NOT_READY_MESSAGE);
+        FeeRuleSnapshot snapshot = feeRuleQuery.findActiveForLot(lotId);
+        return snapshot == null ? null : snapshot.feeRuleId();
     }
 }

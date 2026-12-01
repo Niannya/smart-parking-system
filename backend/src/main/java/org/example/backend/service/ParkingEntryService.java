@@ -36,9 +36,9 @@ import java.util.UUID;
  *   <li>启用的绑定车辆写 vehicleId，停用或未绑定写 null，车牌快照始终保存。</li>
  * </ol>
  *
- * <p>成员 1 的 Guard 已通过 {@link ParkingEntryDependencyAdapter} 接入；成员 3 的
- * {@code FeeRuleQuery} 尚未合并时，取规则方法会抛出明确的 500 业务错误，
- * 入场接口不会伪装成功。替换方式见 {@code docs/成员2_交付与合并操作说明.md}。</p>
+ * <p>成员 1 的 Guard 与成员 3 的 {@code FeeRuleQuery} 均已通过
+ * {@link ParkingEntryDependencyAdapter} 接入到同一事务；成员 3 在无生效规则时
+ * 自行抛 4303，本服务不再伪装成功或复制规则 SQL。</p>
  */
 @Service
 public class ParkingEntryService {
