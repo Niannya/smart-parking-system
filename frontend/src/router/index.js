@@ -47,7 +47,7 @@ const router = createRouter({
         { path: 'areas', name: 'admin-areas', component: () => import('../views/parking/AreaManage.vue') },
         { path: 'spaces', name: 'admin-spaces', component: () => import('../views/admin/ParkingSpacesView.vue') },
         { path: 'entries', name: 'admin-entries', component: () => import('../views/admin/ParkingEntriesView.vue') },
-        pending('exits', 'admin-exits', '车辆离场'),
+        { path: 'exits', name: 'admin-exits', component: () => import('../views/admin/ParkingExitsView.vue') },
         pending('rules', 'admin-rules', '收费规则'),
         pending('records', 'admin-records', '停车记录'),
       ],
