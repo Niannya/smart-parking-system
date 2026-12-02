@@ -1,5 +1,7 @@
 package org.example.backend.dto;
 
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
+
 import java.math.BigDecimal;
 
 /**
@@ -19,6 +21,7 @@ public class ExitRequest {
         return paymentMethod;
     }
 
+    @JsonDeserialize(using = ExitJsonInput.Text.class)
     public void setPaymentMethod(String paymentMethod) {
         this.paymentMethod = paymentMethod;
     }
@@ -27,6 +30,7 @@ public class ExitRequest {
         return amountPaid;
     }
 
+    @JsonDeserialize(using = ExitJsonInput.Amount.class)
     public void setAmountPaid(BigDecimal amountPaid) {
         this.amountPaid = amountPaid;
     }
@@ -35,6 +39,7 @@ public class ExitRequest {
         return remark;
     }
 
+    @JsonDeserialize(using = ExitJsonInput.Text.class)
     public void setRemark(String remark) {
         this.remark = remark;
     }

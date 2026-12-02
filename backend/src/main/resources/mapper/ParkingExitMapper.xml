@@ -51,7 +51,7 @@
         SELECT <include refid="recordColumns"/>
         <include refid="recordFrom"/>
         WHERE r.id = #{id}
-        FOR UPDATE
+        FOR UPDATE OF r
     </select>
 
     <insert id="insertPayment" parameterType="org.example.backend.dto.PaymentInsert">
@@ -59,6 +59,7 @@
                                     payment_method, payment_time, remark, handled_by)
         VALUES (#{paymentNo}, #{parkingRecordId}, #{amountDue}, #{amountPaid},
                 #{paymentMethod}, #{paymentTime}, #{remark}, #{handledBy})
+        ON CONFLICT (payment_no) DO NOTHING
     </insert>
 
     <update id="completeRecord">
@@ -80,10 +81,6 @@
             exit_admin_id = #{exitAdminId}, updated_at = now()
         WHERE id = #{id} AND status = 'PARKING'
     </update>
-
-    <select id="paymentNoExists" resultType="boolean">
-        SELECT EXISTS(SELECT 1 FROM payment_record WHERE payment_no = #{paymentNo})
-    </select>
 
     <select id="countPaymentsByRecord" resultType="int">
         SELECT COUNT(1) FROM payment_record WHERE parking_record_id = #{recordId}

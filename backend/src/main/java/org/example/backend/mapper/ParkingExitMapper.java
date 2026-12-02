@@ -24,9 +24,10 @@ public interface ParkingExitMapper {
 
     ParkingRecordRow selectById(@Param("id") Long id);
 
-    /** 行锁读在场记录：SELECT ... FOR UPDATE */
+    /** 只锁停车记录，不锁查询中联接的区域和车位。 */
     ParkingRecordRow selectByIdForUpdate(@Param("id") Long id);
 
+    /** 返回 1 表示已入账；0 仅表示 payment_no 冲突，其他唯一键冲突仍抛异常。 */
     int insertPayment(PaymentInsert payment);
 
     /** 条件完成记录：WHERE id AND status='PARKING'，返回受影响行数（须为 1） */
@@ -42,8 +43,6 @@ public interface ParkingExitMapper {
                      @Param("reason") String reason,
                      @Param("exitTime") OffsetDateTime exitTime,
                      @Param("exitAdminId") Long exitAdminId);
-
-    boolean paymentNoExists(@Param("paymentNo") String paymentNo);
 
     /** 测试断言用：某记录的支付笔数 */
     int countPaymentsByRecord(@Param("recordId") Long recordId);

@@ -22,14 +22,18 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.dao.DuplicateKeyException;
 
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -40,6 +44,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -77,7 +82,6 @@ class ParkingExitServiceTest {
                 .thenReturn(new CurrentUserView(1L, CurrentUserView.ROLE_ADMIN));
         lenient().when(feeRuleQuery.getSnapshotById(3L)).thenReturn(RULE);
         lenient().when(feeRuleQuery.getSnapshotById(9L)).thenReturn(NEW_RULE);
-        lenient().when(exitMapper.paymentNoExists(anyString())).thenReturn(false);
         lenient().when(exitMapper.insertPayment(any(PaymentInsert.class))).thenReturn(1);
         lenient().when(exitMapper.completeRecord(anyLong(), any(OffsetDateTime.class), anyLong())).thenReturn(1);
         lenient().when(exitMapper.markAbnormal(anyLong(), anyString(), any(OffsetDateTime.class), anyLong())).thenReturn(1);
@@ -140,6 +144,9 @@ class ParkingExitServiceTest {
                 () -> service.findActive("京A12345", "R1")));
         assertCode(ErrorCode.INVALID_REQUEST.getCode(), assertThrows(BusinessException.class,
                 () -> service.findActive(null, null)));
+        assertCode(ErrorCode.INVALID_LICENSE_PLATE.getCode(), assertThrows(BusinessException.class,
+                () -> service.findActive("京A12", null)));
+        verify(exitMapper, never()).selectActiveByPlate("京A12");
         assertCode(ErrorCode.ACTIVE_RECORD_NOT_FOUND.getCode(), assertThrows(BusinessException.class,
                 () -> service.findActive(null, "R-not-exists")));
     }
@@ -183,7 +190,9 @@ class ParkingExitServiceTest {
     void exitWritesPaymentCompletesRecordAndReleasesSpace() {
         when(exitMapper.selectByIdForUpdate(101L)).thenReturn(parkingRow());
 
-        ExitResultDto result = service.exit(101L, cash("5.00"));
+        ExitRequest request = cash("5.00");
+        request.setPaymentMethod(" cash ");
+        ExitResultDto result = service.exit(101L, request);
         assertEquals("COMPLETED", result.getStatus());
         assertEquals("FREE", result.getSpaceStatus());
         assertEquals(new BigDecimal("5.00"), result.getAmountDue());
@@ -296,13 +305,47 @@ class ParkingExitServiceTest {
     }
 
     @Test
-    @DisplayName("支付编号预检冲突时重新生成；5 次都冲突则 4505")
+    @DisplayName("支付编号插入冲突后换号，返回实际入账的编号，只完成一次离场")
     void paymentNoCollision() {
         when(exitMapper.selectByIdForUpdate(101L)).thenReturn(parkingRow());
-        when(exitMapper.paymentNoExists(anyString())).thenReturn(true);
+        List<String> numbers = new ArrayList<>();
+        when(exitMapper.insertPayment(any(PaymentInsert.class))).thenAnswer(call -> {
+            numbers.add(call.getArgument(0, PaymentInsert.class).getPaymentNo());
+            return numbers.size() == 1 ? 0 : 1;
+        });
+        ExitResultDto result = service.exit(101L, cash("5.00"));
+        assertEquals(2, numbers.size());
+        assertNotEquals(numbers.get(0), numbers.get(1));
+        assertEquals(numbers.get(1), result.getPaymentNo());
+        InOrder order = inOrder(exitMapper);
+        order.verify(exitMapper, times(2)).insertPayment(any(PaymentInsert.class));
+        order.verify(exitMapper).completeRecord(101L, ENTRY.plusMinutes(61), 1L);
+        order.verify(exitMapper).releaseSpace(11L);
+    }
+
+    @Test
+    @DisplayName("连续 5 次支付编号冲突：返回 4505，不完成离场或释放车位")
+    void paymentNoRetriesExhausted() {
+        when(exitMapper.selectByIdForUpdate(101L)).thenReturn(parkingRow());
+        when(exitMapper.insertPayment(any(PaymentInsert.class))).thenReturn(0);
         assertCode(ErrorCode.EXIT_CONFLICT.getCode(), assertThrows(BusinessException.class,
                 () -> service.exit(101L, cash("5.00"))));
-        verify(exitMapper, never()).insertPayment(any(PaymentInsert.class));
+        verify(exitMapper, times(5)).insertPayment(any(PaymentInsert.class));
+        verify(exitMapper, never()).completeRecord(anyLong(), any(OffsetDateTime.class), anyLong());
+        verify(exitMapper, never()).releaseSpace(anyLong());
+    }
+
+    @Test
+    @DisplayName("同一停车记录已有流水：返回 4505，不换号重试")
+    void duplicatePaymentForRecordIsNotRetried() {
+        when(exitMapper.selectByIdForUpdate(101L)).thenReturn(parkingRow());
+        when(exitMapper.insertPayment(any(PaymentInsert.class)))
+                .thenThrow(new DuplicateKeyException("uk_payment_record_parking"));
+        assertCode(ErrorCode.EXIT_CONFLICT.getCode(), assertThrows(BusinessException.class,
+                () -> service.exit(101L, cash("5.00"))));
+        verify(exitMapper).insertPayment(any(PaymentInsert.class));
+        verify(exitMapper, never()).completeRecord(anyLong(), any(OffsetDateTime.class), anyLong());
+        verify(exitMapper, never()).releaseSpace(anyLong());
     }
 
     @Test

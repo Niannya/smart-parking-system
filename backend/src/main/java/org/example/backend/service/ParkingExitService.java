@@ -17,6 +17,7 @@ import org.example.backend.support.CurrentUserProvider;
 import org.example.backend.support.CurrentUserView;
 import org.example.backend.support.PlateNormalizer;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -43,6 +44,7 @@ public class ParkingExitService {
 
     private static final int REMARK_MAX_LENGTH = 500;
     private static final int REASON_MAX_LENGTH = 500;
+    private static final int PAYMENT_NO_ATTEMPTS = 5;
 
     private final ParkingExitMapper exitMapper;
     private final FeeRuleQuery feeRuleQuery;
@@ -72,8 +74,12 @@ public class ParkingExitService {
         if (hasPlate == hasRecordNo) {
             throw new BusinessException(ErrorCode.INVALID_REQUEST, "车牌与记录编号必须且只能填写一个");
         }
+        String plate = PlateNormalizer.normalize(licensePlate);
+        if (hasPlate && !PlateNormalizer.isValid(plate)) {
+            throw new BusinessException(ErrorCode.INVALID_LICENSE_PLATE, "车牌格式不正确");
+        }
         ParkingRecordRow record = hasPlate
-                ? exitMapper.selectActiveByPlate(PlateNormalizer.normalize(licensePlate))
+                ? exitMapper.selectActiveByPlate(plate)
                 : exitMapper.selectActiveByRecordNo(recordNo.trim());
         if (record == null) {
             throw new BusinessException(ErrorCode.ACTIVE_RECORD_NOT_FOUND, "没有对应的在场停车记录");
@@ -116,20 +122,20 @@ public class ParkingExitService {
         FeeRuleSnapshot rule = feeRuleQuery.getSnapshotById(record.getFeeRuleId());
         OffsetDateTime exitTime = OffsetDateTime.now(clock);
         FeeCalculator.FeeResult result = FeeCalculator.calculate(record.getEntryTime(), exitTime, rule);
-        BigDecimal amountPaid = validatePayment(request, result.amountDue());
+        String method = normalizePaymentMethod(request.getPaymentMethod());
+        String remark = checkedText(request.getRemark(), "备注", REMARK_MAX_LENGTH);
+        BigDecimal amountPaid = validatePayment(method, remark, request.getAmountPaid(), result.amountDue());
 
         Long adminId = requireAdminId();
-        String paymentNo = generatePaymentNo();
         PaymentInsert payment = new PaymentInsert();
-        payment.setPaymentNo(paymentNo);
         payment.setParkingRecordId(record.getId());
         payment.setAmountDue(result.amountDue());
         payment.setAmountPaid(amountPaid);
-        payment.setPaymentMethod(request.getPaymentMethod().toUpperCase(Locale.ROOT));
+        payment.setPaymentMethod(method);
         payment.setPaymentTime(exitTime);
-        payment.setRemark(trimToNull(request.getRemark()));
+        payment.setRemark(remark);
         payment.setHandledBy(adminId);
-        exitMapper.insertPayment(payment);
+        String paymentNo = insertPayment(payment);
 
         if (exitMapper.completeRecord(record.getId(), exitTime, adminId) != 1) {
             throw new BusinessException(ErrorCode.EXIT_CONFLICT, "离场并发冲突，请刷新后重试");
@@ -151,13 +157,9 @@ public class ParkingExitService {
         if (!"PARKING".equals(record.getStatus())) {
             throw new BusinessException(ErrorCode.RECORD_ALREADY_EXITED, "该记录已离场，不能重复操作");
         }
-        String reason = request == null ? null : trimToNull(request.getReason());
+        String reason = request == null ? null : checkedText(request.getReason(), "异常离场原因", REASON_MAX_LENGTH);
         if (reason == null) {
             throw new BusinessException(ErrorCode.INVALID_REQUEST, "异常离场原因必填");
-        }
-        if (reason.length() > REASON_MAX_LENGTH) {
-            throw new BusinessException(ErrorCode.INVALID_REQUEST,
-                    "异常离场原因最长 " + REASON_MAX_LENGTH + " 字符");
         }
 
         FeeRuleSnapshot rule = feeRuleQuery.getSnapshotById(record.getFeeRuleId());
@@ -175,26 +177,23 @@ public class ParkingExitService {
                 result.amountDue(), null, "ABNORMAL", "FREE");
     }
 
-    /** 支付校验：普通支付实收=应收；免费放行实收 0 且原因非空 */
-    private BigDecimal validatePayment(ExitRequest request, BigDecimal amountDue) {
-        String method = request.getPaymentMethod() == null ? null : request.getPaymentMethod().trim();
-        if (method == null || method.isEmpty()) {
+    private static String normalizePaymentMethod(String method) {
+        if (method == null || method.isBlank()) {
             throw new BusinessException(ErrorCode.INVALID_REQUEST, "支付方式不能为空");
         }
-        String normalized = method.toUpperCase(Locale.ROOT);
+        String normalized = method.strip().toUpperCase(Locale.ROOT);
         if (!normalized.equals("CASH") && !normalized.equals("ELECTRONIC")
                 && !normalized.equals("FREE_RELEASE")) {
             throw new BusinessException(ErrorCode.INVALID_REQUEST,
                     "支付方式仅支持 CASH/ELECTRONIC/FREE_RELEASE");
         }
-        String remark = trimToNull(request.getRemark());
-        if (remark != null && remark.length() > REMARK_MAX_LENGTH) {
-            throw new BusinessException(ErrorCode.INVALID_REQUEST, "备注最长 " + REMARK_MAX_LENGTH + " 字符");
-        }
+        return normalized;
+    }
 
-        if ("FREE_RELEASE".equals(normalized)) {
-            BigDecimal paid = request.getAmountPaid() == null ? BigDecimal.ZERO : request.getAmountPaid();
-            if (paid.compareTo(BigDecimal.ZERO) != 0) {
+    /** 支付校验：普通支付实收=应收；免费放行实收 0 且原因非空 */
+    private static BigDecimal validatePayment(String method, String remark, BigDecimal paid, BigDecimal amountDue) {
+        if ("FREE_RELEASE".equals(method)) {
+            if (paid != null && paid.signum() != 0) {
                 throw new BusinessException(ErrorCode.PAYMENT_AMOUNT_MISMATCH, "免费放行实收金额必须为 0");
             }
             if (remark == null) {
@@ -203,7 +202,6 @@ public class ParkingExitService {
             return BigDecimal.ZERO.setScale(2);
         }
 
-        BigDecimal paid = request.getAmountPaid();
         if (paid == null) {
             throw new BusinessException(ErrorCode.INVALID_REQUEST, "实收金额不能为空");
         }
@@ -217,12 +215,22 @@ public class ParkingExitService {
         return paid.setScale(2, RoundingMode.HALF_UP);
     }
 
-    /** paymentNo：P + UUID 去连字符后前 31 位（共 32 字符），预检唯一，最终靠数据库唯一索引兜底 */
-    private String generatePaymentNo() {
-        for (int attempt = 0; attempt < 5; attempt++) {
+    /** 只有 payment_no 撞号才换号；同一停车记录重复收款属于业务冲突。 */
+    private String insertPayment(PaymentInsert payment) {
+        for (int attempt = 0; attempt < PAYMENT_NO_ATTEMPTS; attempt++) {
             String paymentNo = "P" + UUID.randomUUID().toString().replace("-", "").substring(0, 31);
-            if (!exitMapper.paymentNoExists(paymentNo)) {
+            payment.setPaymentNo(paymentNo);
+            int rows;
+            try {
+                rows = exitMapper.insertPayment(payment);
+            } catch (DuplicateKeyException ex) {
+                throw new BusinessException(ErrorCode.EXIT_CONFLICT, "支付记录冲突，请刷新后核对");
+            }
+            if (rows == 1) {
                 return paymentNo;
+            }
+            if (rows != 0) {
+                throw new BusinessException(ErrorCode.EXIT_CONFLICT, "支付记录写入行数异常");
             }
         }
         throw new BusinessException(ErrorCode.EXIT_CONFLICT, "支付编号生成冲突，请重试");
@@ -243,11 +251,14 @@ public class ParkingExitService {
         return recordId;
     }
 
-    private static String trimToNull(String value) {
+    private static String checkedText(String value, String label, int limit) {
         if (value == null) {
             return null;
         }
-        String trimmed = value.trim();
+        String trimmed = value.strip();
+        if (trimmed.codePointCount(0, trimmed.length()) > limit) {
+            throw new BusinessException(ErrorCode.INVALID_REQUEST, label + "最长 " + limit + " 字符");
+        }
         return trimmed.isEmpty() ? null : trimmed;
     }
 
