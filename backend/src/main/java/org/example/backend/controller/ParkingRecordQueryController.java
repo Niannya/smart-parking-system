@@ -41,7 +41,9 @@ public class ParkingRecordQueryController {
     }
 
     @GetMapping("/api/parking-records/{id}")
-    public ApiResult<RecordDto> detail(@PathVariable("id") String id) {
+    public ApiResult<RecordDto> detail(@PathVariable("id") String id,
+                                       @RequestParam MultiValueMap<String, String> params) {
+        checkKeys(params, Set.of());
         return ApiResult.ok(service.getForAdmin(PathIds.parse(id, "停车记录 ID")));
     }
 
