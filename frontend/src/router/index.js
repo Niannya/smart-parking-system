@@ -3,9 +3,6 @@ import { setUnauthorizedHandler } from '../api/http'
 import { clearSession, restoreSession } from '../auth/session'
 
 const NoticeView = () => import('../views/RouteNoticeView.vue')
-const pending = (path, name, title) => ({
-  path, name, component: NoticeView, props: { title, message: '该模块尚未接入。' },
-})
 
 export const menus = {
   ADMIN: [
@@ -48,8 +45,8 @@ const router = createRouter({
         { path: 'spaces', name: 'admin-spaces', component: () => import('../views/admin/ParkingSpacesView.vue') },
         { path: 'entries', name: 'admin-entries', component: () => import('../views/admin/ParkingEntriesView.vue') },
         { path: 'exits', name: 'admin-exits', component: () => import('../views/admin/ParkingExitsView.vue') },
-        pending('rules', 'admin-rules', '收费规则'),
-        pending('records', 'admin-records', '停车记录'),
+        { path: 'rules', name: 'admin-rules', component: () => import('../views/admin/FeeRulesView.vue') },
+        { path: 'records', name: 'admin-records', component: () => import('../views/admin/ParkingRecordsView.vue') },
       ],
     },
     {
@@ -58,7 +55,7 @@ const router = createRouter({
       children: [
         { path: '', redirect: { name: 'owner-vehicles' } },
         { path: 'vehicles', name: 'owner-vehicles', component: () => import('../views/owner/VehiclesView.vue') },
-        pending('records', 'owner-records', '我的停车记录'),
+        { path: 'records', name: 'owner-records', component: () => import('../views/owner/ParkingRecordsView.vue') },
       ],
     },
     {
